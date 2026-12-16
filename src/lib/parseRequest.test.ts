@@ -32,3 +32,23 @@ describe('test parse request function', () => {
     })
   })
 })
+
+describe('refuses paths that are not a package', () => {
+  test.each([
+    "/..%2F..%2F..%2F/-/.env",
+    "/../../../-/package.json",
+    "/..%2F..%2F..%2F..%2FWindows/-/win.ini",
+    "/..",
+    "/react/-/..",
+    "/react/-/..%2F..%2F.env",
+    "/react/-/a/b.tgz",
+    "/a/b",
+    "/@scope/name/extra",
+    "/@scope/..",
+    "/C:%5CWindows/-/win.ini",
+    "/react/-/x%00.tgz",
+    "/%E0%A4%A",
+  ])('%s', (url) => {
+    expect(parseRequest(url)).toBeNull()
+  })
+})
