@@ -23,6 +23,7 @@ export class H2ConnectionManager {
   private readonly connecting = new SingleFlight<http2.ClientHttp2Session>();
   private readonly connect: Connect;
   private readonly pingIntervalMs: number;
+  private readonly idleTimeoutMs: number;
 
   constructor(
     targetUrl: string,
@@ -31,10 +32,12 @@ export class H2ConnectionManager {
       // Injectable for testing; defaults to a real SOCKS/TLS HTTP/2 connection.
       connect,
       pingIntervalMs = 30_000,
-    }: { connect?: Connect; pingIntervalMs?: number } = {},
+      idleTimeoutMs = 60_000,
+    }: { connect?: Connect; pingIntervalMs?: number; idleTimeoutMs?: number } = {},
   ) {
     this.connect = connect ?? (() => connectViaSocks(targetUrl, socksProxy));
     this.pingIntervalMs = pingIntervalMs;
+    this.idleTimeoutMs = idleTimeoutMs;
   }
 
   private isUsable(
@@ -83,12 +86,27 @@ export class H2ConnectionManager {
     for (let attempt = 0; ; attempt++) {
       const session = await this.getSession();
       try {
-        return session.request(headers);
+        const stream = session.request(headers);
+        this.failWhenIdle(stream);
+        return stream;
       } catch (err) {
         if (attempt > 0 || !isDeadSessionError(err)) throw err;
         if (this.session === session) this.session = null;
       }
     }
+  }
+
+  /**
+   * Fails a stream on which nothing arrives for `idleTimeoutMs`. PINGs only
+   * prove the connection is alive; upstream can still go silent on a single
+   * request, which would hang it and every request coalesced onto it. Only the
+   * stream is destroyed, as the session is shared with other requests.
+   */
+  private failWhenIdle(stream: http2.ClientHttp2Stream) {
+    if (this.idleTimeoutMs <= 0) return;
+    stream.setTimeout(this.idleTimeoutMs, () => {
+      stream.destroy(new Error(`upstream sent nothing for ${this.idleTimeoutMs}ms`));
+    });
   }
 
   /**

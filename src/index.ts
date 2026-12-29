@@ -25,6 +25,7 @@ import {
   SKIP_304_CHECK,
   SOCKS_PROXY,
   PING_INTERVAL_MS,
+  IDLE_TIMEOUT_MS,
   PYPI_UPSTREAM,
   PYPI_FILES_UPSTREAM,
   NPM_PATH,
@@ -42,15 +43,18 @@ if (removedTempFiles > 0) {
 
 const connection = new H2ConnectionManager(TARGET, SOCKS_PROXY, {
   pingIntervalMs: PING_INTERVAL_MS,
+  idleTimeoutMs: IDLE_TIMEOUT_MS,
 });
 // Fail fast at startup if the upstream is unreachable.
 await connection.getSession();
 
 const pypiIndex = new H2ConnectionManager(PYPI_UPSTREAM, SOCKS_PROXY, {
   pingIntervalMs: PING_INTERVAL_MS,
+  idleTimeoutMs: IDLE_TIMEOUT_MS,
 });
 const pypiFiles = new H2ConnectionManager(PYPI_FILES_UPSTREAM, SOCKS_PROXY, {
   pingIntervalMs: PING_INTERVAL_MS,
+  idleTimeoutMs: IDLE_TIMEOUT_MS,
 });
 // Warm up PyPI too, but don't fail startup: npm must keep working without it,
 // and a failed session is retried on the first Python request.

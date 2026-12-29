@@ -37,6 +37,15 @@ export const PING_INTERVAL_MS: number = Number(
 );
 
 /**
+ * How long (ms) an upstream request may receive nothing before it is failed, so
+ * one silent response can't hang everyone waiting for that package. Slow
+ * downloads are fine as long as data keeps arriving. 0 disables it.
+ */
+export const IDLE_TIMEOUT_MS: number = Number(
+  process.env.IDLE_TIMEOUT_MS ?? 60_000,
+);
+
+/**
  * Optional SOCKS5 proxy for the upstream connection. When SOCKS_HOST is unset,
  * the proxy connects directly. Useful for tunnelling around restrictive firewalls.
  */

@@ -5,6 +5,7 @@ import { H2ConnectionManager } from "@src/lib/h2ConnectionManager";
 
 /** Minimal stand-in for an HTTP/2 client session. */
 class FakeSession extends EventEmitter {
+  static noTimeout = () => {};
   destroyed = false;
   closed = false;
   close() {
@@ -28,7 +29,7 @@ class FakeSession extends EventEmitter {
         code: "ERR_HTTP2_INVALID_SESSION",
       });
     }
-    return { from: this };
+    return { from: this, setTimeout: FakeSession.noTimeout };
   }
 }
 

@@ -17,8 +17,10 @@ import {
   getEtagForRegistry,
   getRewriteUrl,
 } from "@src/lib/packageMeta";
+import { GrowingFile } from "@src/lib/growingFile";
 import { SingleFlight } from "@src/lib/singleFlight";
 import type { parseRequest } from "@src/lib/parseRequest";
+import type { ClientHttp2Stream } from "node:http2";
 import type { H2ConnectionManager } from "@src/lib/h2ConnectionManager";
 
 /**
@@ -39,9 +41,45 @@ function serveTarballFromCache(tarballPath: string, res: http.ServerResponse) {
 }
 
 /**
- * Downloads the tarball from upstream into the cache, optionally teeing the
- * bytes to `leaderRes` so the request that started the download is served
- * live. Resolves once a non-200 response is proxied or the cache file has been
+ * Calls `fail` once if the upstream stream errors, or closes before its body
+ * ended. The latter matters because a dropped HTTP/2 session can destroy a
+ * stream with only a `close` event: `.pipe()` and `pipeline()` then wait
+ * forever, and with them every request coalesced onto this download.
+ */
+function onUpstreamFailure(proxyReq: ClientHttp2Stream, fail: (err: Error) => void) {
+  let failed = false;
+  const failOnce = (err: Error) => {
+    if (failed) return;
+    failed = true;
+    fail(err);
+  };
+  proxyReq.on("error", failOnce);
+  proxyReq.on("close", () => {
+    if (!proxyReq.readableEnded) {
+      failOnce(new Error("upstream closed the stream before the body ended"));
+    }
+  });
+}
+
+/** Ends a response whose download failed, so the client sees an error, not a short body. */
+function failResponse(res: http.ServerResponse) {
+  if (res.headersSent) {
+    res.destroy();
+  } else {
+    res.writeHead(502);
+    res.end();
+  }
+}
+
+/** Logs a failed response; a client hanging up early is normal, not a failure. */
+function logPipeError(err: NodeJS.ErrnoException | null) {
+  if (err && err.code !== "ERR_STREAM_PREMATURE_CLOSE") console.error(err);
+}
+
+/**
+ * Downloads the tarball from upstream into the cache, serving `leaderRes`
+ * (the request that started the download) from the file as it grows. Resolves
+ * once a non-200 response starts being proxied or the cache file has been
  * written and atomically renamed into place; rejects on upstream/write errors.
  */
 async function downloadTarball(
@@ -57,7 +95,8 @@ async function downloadTarball(
     // Hoisted so the upstream `error` handler can tear down an in-progress
     // write, even if the failure arrives after the temp file was opened.
     let tempFile: string | undefined;
-    let fileStream: fs.WriteStream | undefined;
+    let fileStream: GrowingFile | undefined;
+    let failed = false;
 
     proxyReq.on("response", async (h) => {
       const status = h[":status"] || 500;
@@ -67,21 +106,26 @@ async function downloadTarball(
       if (status !== 200) {
         leaderRes.writeHead(status, responseHeaders);
         proxyReq.pipe(leaderRes);
-        // Not cacheable, but the request itself succeeded end-to-end.
-        proxyReq.on("end", () => resolve());
+        // Not cacheable, so there is nothing for other requests to wait for.
+        resolve();
         return;
       }
 
       await ensureDirectory(packagePaths.dir);
+      if (failed) return;
       leaderRes.writeHead(status, responseHeaders);
 
       tempFile = `${packagePaths.tarball}.${randomID()}.tmp`;
-      fileStream = fs.createWriteStream(tempFile);
       const currentTempFile = tempFile;
-      const tee = new PassThrough();
-      proxyReq.pipe(tee);
-      tee.pipe(fileStream);
-      tee.pipe(leaderRes);
+      const expectedBytes = Number(h["content-length"]);
+      fileStream = new GrowingFile(tempFile, (bytes) =>
+        // Node can report a cut-off body as a normal `end`; never cache one.
+        proxyReq.rstCode || (expectedBytes && bytes !== expectedBytes)
+          ? new Error(`upstream sent an incomplete tarball: ${packagePaths.tarball}`)
+          : null,
+      );
+      proxyReq.pipe(fileStream);
+      if (!leaderRes.destroyed) pipeline(fileStream.createReader(), leaderRes, logPipeError);
 
       fileStream.on("finish", () => {
         fs.rename(currentTempFile, packagePaths.tarball!, (err) => {
@@ -99,13 +143,13 @@ async function downloadTarball(
       });
     });
 
-    proxyReq.on("error", (err) => {
+    onUpstreamFailure(proxyReq, (err) => {
+      failed = true;
       // `.pipe()` does not forward source errors to the write stream, so on an
       // upstream failure the temp file would otherwise be left orphaned on disk.
       if (fileStream) fileStream.destroy();
       if (tempFile) fs.unlink(tempFile, () => {});
-      if (!leaderRes.headersSent) leaderRes.writeHead(502);
-      leaderRes.end();
+      failResponse(leaderRes);
       reject(err);
     });
 
@@ -145,7 +189,7 @@ export async function handleTarball(
     downloadTarball(upstream, headers, packagePaths, res),
   );
 
-  // A follower that raced past the peek() check above: don't tee to it here
+  // A follower that raced past the peek() check above: don't stream to it here
   // (the leader owns `res` only when we are the leader). Wait, then serve cache.
   if (!leader) {
     try {
@@ -212,12 +256,7 @@ function sendGzip(source: Readable, res: http.ServerResponse, acceptsGzip: boole
   }
   const gunzip = zlib.createGunzip();
   source.pipe(gunzip);
-  pipeline(gunzip, res, (err) => {
-    // A client hanging up early is normal, not a failure.
-    if (err && (err as NodeJS.ErrnoException).code !== "ERR_STREAM_PREMATURE_CLOSE") {
-      console.error(err);
-    }
-  });
+  pipeline(gunzip, res, logPipeError);
 }
 
 /**
@@ -338,14 +377,18 @@ async function fetchPackageJSON(
   const proxyReq = await upstream.request(headers);
 
   return new Promise<PackageJSONOutcome>((resolve, reject) => {
-    // Hoisted so the upstream `error` handler can clean up an in-progress write.
+    // Hoisted so the upstream failure handler can clean up an in-progress write.
     let tempFile: string | undefined;
-    let fileStream: fs.WriteStream | undefined;
+    let fileStream: GrowingFile | undefined;
+    let failed = false;
+    // Set once the response no longer depends on the upstream body.
+    let answered = false;
 
     proxyReq.on("response", async (h) => {
       const status = h[":status"] || 500;
 
       if (status === 304) {
+        answered = true;
         // Cache is still fresh upstream; serve it, honouring the client's ETag
         // and rewriting a stale proxy host if SERVER_URL changed since caching.
         serveCachedPackageJSON(
@@ -363,6 +406,7 @@ async function fetchPackageJSON(
       }
 
       if (status !== 200) {
+        answered = true;
         const passStatus = status >= 500 ? 502 : status;
         leaderRes.writeHead(passStatus);
         leaderRes.end();
@@ -389,9 +433,10 @@ async function fetchPackageJSON(
       // Ensure the cache directory exists before writing, otherwise the write
       // silently fails with ENOENT and the metadata is never cached.
       await ensureDirectory(packagePaths.dir);
+      if (failed) return;
 
       tempFile = `${packagePaths.packageJSON}.${randomID()}.tmp`;
-      fileStream = fs.createWriteStream(tempFile);
+      fileStream = new GrowingFile(tempFile);
       const currentTempFile = tempFile;
       const transform = makeTransform();
       const tee = new PassThrough();
@@ -417,7 +462,11 @@ async function fetchPackageJSON(
         }
       });
       tee.pipe(fileStream);
-      sendGzip(tee, leaderRes, acceptsGzip);
+      if (!leaderRes.destroyed) {
+        const reader = fileStream.createReader();
+        if (acceptsGzip) pipeline(reader, leaderRes, logPipeError);
+        else pipeline(reader, zlib.createGunzip(), leaderRes, logPipeError);
+      }
 
       fileStream.on("finish", async () => {
         // Fall back to a content hash when upstream doesn't supply an ETag, so
@@ -445,13 +494,14 @@ async function fetchPackageJSON(
       });
     });
 
-    proxyReq.on("error", (err) => {
+    onUpstreamFailure(proxyReq, (err) => {
+      if (answered) return;
+      failed = true;
       // Clean up a partially written temp file if the failure lands after the
       // response started streaming to disk.
       if (fileStream) fileStream.destroy();
       if (tempFile) fs.unlink(tempFile, () => {});
-      if (!leaderRes.headersSent) leaderRes.writeHead(502);
-      leaderRes.end();
+      failResponse(leaderRes);
       reject(err);
     });
 
