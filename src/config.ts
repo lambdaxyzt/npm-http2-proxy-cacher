@@ -46,6 +46,15 @@ export const IDLE_TIMEOUT_MS: number = Number(
 );
 
 /**
+ * How long (ms) opening an upstream connection may take in total, including the
+ * SOCKS and TLS handshakes, before it fails and the next request tries again.
+ * 0 disables it.
+ */
+export const CONNECT_TIMEOUT_MS: number = Number(
+  process.env.CONNECT_TIMEOUT_MS ?? 30_000,
+);
+
+/**
  * Optional SOCKS5 proxy for the upstream connection. When SOCKS_HOST is unset,
  * the proxy connects directly. Useful for tunnelling around restrictive firewalls.
  */

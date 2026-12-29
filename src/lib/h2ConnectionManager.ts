@@ -33,9 +33,15 @@ export class H2ConnectionManager {
       connect,
       pingIntervalMs = 30_000,
       idleTimeoutMs = 60_000,
-    }: { connect?: Connect; pingIntervalMs?: number; idleTimeoutMs?: number } = {},
+      connectTimeoutMs = 30_000,
+    }: {
+      connect?: Connect;
+      pingIntervalMs?: number;
+      idleTimeoutMs?: number;
+      connectTimeoutMs?: number;
+    } = {},
   ) {
-    this.connect = connect ?? (() => connectViaSocks(targetUrl, socksProxy));
+    this.connect = connect ?? (() => connectViaSocks(targetUrl, socksProxy, connectTimeoutMs));
     this.pingIntervalMs = pingIntervalMs;
     this.idleTimeoutMs = idleTimeoutMs;
   }

@@ -21,14 +21,22 @@ export interface SocksProxy {
  * Opens an HTTP/2 session to `targetUrl`. When `socksProxy` is provided the
  * underlying TCP connection is tunnelled through a SOCKS5 proxy; otherwise it
  * connects directly. TLS with ALPN "h2" is negotiated in both cases.
+ *
+ * Rejects if that takes longer than `timeoutMs` in total; 0 leaves only the SOCKS
+ * client's own 30 s limit. A SOCKS proxy may accept the tunnel at once and then
+ * never relay a byte, which would leave the TLS handshake, and every request
+ * waiting for it, hanging.
  */
 export async function connectViaSocks(
   targetUrl: string,
   socksProxy: SocksProxy | null = null,
+  timeoutMs = 30_000,
 ): Promise<http2.ClientHttp2Session> {
   const url = new URL(targetUrl);
   const host = url.hostname;
   const port = Number(url.port) || 443;
+  const via = socksProxy ? ` via SOCKS ${socksProxy.host}:${socksProxy.port}` : "";
+  const startedAt = Date.now();
 
   const socket = socksProxy
     ? (
@@ -36,6 +44,7 @@ export async function connectViaSocks(
           proxy: { host: socksProxy.host, port: socksProxy.port, type: 5 },
           command: "connect",
           destination: { host, port },
+          ...(timeoutMs > 0 && { timeout: timeoutMs }),
         })
       ).socket
     : net.connect({ host, port });
@@ -43,11 +52,22 @@ export async function connectViaSocks(
   return new Promise<http2.ClientHttp2Session>((resolve, reject) => {
     let tlsSocket: tls.TLSSocket | null = null;
     let client: http2.ClientHttp2Session | null = null;
+    let timer: NodeJS.Timeout | undefined;
 
     function cleanup() {
+      clearTimeout(timer);
       if (client && !client.destroyed) client.close();
       if (tlsSocket && !tlsSocket.destroyed) tlsSocket.destroy();
       if (!socket.destroyed) socket.destroy();
+    }
+
+    if (timeoutMs > 0) {
+      // Whatever the SOCKS handshake left of the limit.
+      const remaining = Math.max(1, timeoutMs - (Date.now() - startedAt));
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`connecting to ${host}:${port}${via} timed out after ${timeoutMs}ms`));
+      }, remaining);
     }
 
     tlsSocket = tls.connect({
@@ -59,11 +79,11 @@ export async function connectViaSocks(
     tlsSocket.on("error", (err) => {
       const detail = describeTlsFailure(tlsSocket, err);
       cleanup();
-      const via = socksProxy ? ` via SOCKS ${socksProxy.host}:${socksProxy.port}` : "";
       reject(new Error(`TLS error connecting to ${host}:${port}${via}: ${detail}`));
     });
 
     tlsSocket.on("secureConnect", () => {
+      clearTimeout(timer);
       if (tlsSocket!.alpnProtocol !== "h2") {
         cleanup();
         reject(new Error("HTTP/2 not negotiated"));

@@ -46,6 +46,7 @@ Copy `.env.example` to `.env` and adjust:
 | `SOCKS_PORT`     | no       | SOCKS5 proxy port (default `1080`).                                |
 | `PING_INTERVAL_MS` | no     | Upstream HTTP/2 keepalive PING interval (default `30000`, `0` = off). |
 | `IDLE_TIMEOUT_MS` | no      | Fail an upstream request that receives nothing for this long (default `60000`, `0` = off). |
+| `CONNECT_TIMEOUT_MS` | no   | Give up opening an upstream connection, SOCKS and TLS included, after this long (default `30000`, `0` = off). |
 | `PYPI_UPSTREAM`  | no       | PyPI to cache from (default `https://pypi.org`); `/simple` is added automatically. |
 | `PYPI_FILES_UPSTREAM` | no  | Where the index's file links point. Default: `https://files.pythonhosted.org` for pypi.org, otherwise `PYPI_UPSTREAM` + `/files` (another instance of this proxy). For a Nexus-style mirror, set it to the repository URL. |
 | `NPM_PATH`       | no       | Route prefix for npm (default `/npm`).                             |
